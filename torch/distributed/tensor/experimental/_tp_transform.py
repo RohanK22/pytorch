@@ -230,7 +230,10 @@ def _mark_sharding(
                     and op_schema.op not in sharding_propagator.op_to_rules
                     and op_schema.op
                     not in sharding_propagator.op_single_dim_strategy_funcs
-                ):
+                ) or op_schema.op.overloadpacket is torch.ops.aten.squeeze_copy:
+                    # squeeze_copy of a shard needs the local args that DTensor
+                    # dispatch rewrites (squeeze only global singletons), which
+                    # this pass does not apply, so it keeps the replicated path.
                     # Mark all as replicated
                     output_sharding = _generate_default_output_sharding(
                         node,

@@ -622,16 +622,16 @@ def pytest_itemcollected(item: Any) -> None:
     distributed CI configs can partition a file into multigpu and `not
     multigpu` halves without touching the test source.
 
-    Also marks the tests of test/distributed, test/export, test/inductor and
-    test/onnx with their folder's name, so that a run can leave a folder out:
-    -m "not distributed and not onnx".
+    Also marks the tests of test/distributed, test/dynamo, test/export,
+    test/inductor and test/onnx with their folder's name, so that a run can leave a
+    folder out, or have one alone: -m "not distributed and not onnx", -m dynamo.
     And a test of test/distributed that fails is not run again in the same process,
     whatever --reruns says, as test/run_test.py has it: there the second run hid
     failures (https://github.com/pytorch/pytorch/issues/162978).
     """
     if _spawns_multiple_processes(getattr(item, "cls", None)):
         item.add_marker("multigpu")
-    for folder in ("distributed", "export", "inductor", "onnx"):
+    for folder in ("distributed", "dynamo", "export", "inductor", "onnx"):
         if item.nodeid.startswith(f"test/{folder}/"):
             item.add_marker(folder)
     if item.nodeid.startswith("test/distributed/"):

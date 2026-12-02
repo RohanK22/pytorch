@@ -16,8 +16,9 @@ env:
   # The compiler cache that the builds on main fill.
   SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
   SCCACHE_REGION: us-east-1
-  # The wheel's name among the files of the run.
-  WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}
+  # The wheel's name among the files of the run: with its variant, where the build has
+  # one, since two wheels can be for the same Python.
+  WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}${{ fromJSON(inputs.build).variant && format('-{0}', fromJSON(inputs.build).variant) || '' }}
 
 jobs:
   pick-builder:
@@ -32,7 +33,14 @@ jobs:
     environment: tci
     outputs:
       machines: ${{ steps.choose.outputs.machines }}
+      started: ${{ steps.clock.outputs.started }}
     steps:
+      # When the run started, in seconds since 1970: this job is the first of the
+      # build, on a machine that GitHub hands out within seconds. The plans of the
+      # shards count their hour from it. A job that is run again without this
+      # one counts from this one's last run.
+      - id: clock
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           sparse-checkout: tools/tci
@@ -223,11 +231,12 @@ jobs:
       # that built it, away from the source tree, with one operation on a tensor. Main
       # does as much after its debug build, since a wheel that built and could not be
       # imported (https://github.com/pytorch/pytorch/issues/164297). The jobs of the
-      # tests start when it has passed.
+      # tests start when it has passed. With the build's `variables`, where it has any:
+      # what a process is started with to import this wheel.
       - run: |
           python -m pip install --no-index --no-deps dist/*.whl
           cd /
-          python -c "import torch; print(torch.__version__, torch.randn(416) + 3.14)"
+          env ${{ fromJSON(inputs.build).variables }} python -c "import torch; print(torch.__version__, torch.randn(416) + 3.14)"
       # macOS: the job's environment is removed, as that action removes its own.
       - if: always() && fromJSON(inputs.build).os == 'macos'
         run: |
@@ -258,7 +267,7 @@ jobs:
           python3 -m tools.tci.machines collector "$RUNNER_TEMP/builds.json" >> "$GITHUB_OUTPUT"
 
   test:
-    needs: [build, pick-collectors]
+    needs: [pick-builder, build, pick-collectors]
     # After the build, when there is a wheel: not for a build without tests, nor where
     # it failed. Also where no collector was chosen: a job then has the first of its
     # list. GitHub lists a job that it skips by its name as it is written here, the
@@ -281,4 +290,5 @@ jobs:
       build: ${{ inputs.build }}
       environment: ${{ toJSON(matrix) }}
       machines: ${{ needs.pick-collectors.outputs.machines }}
+      started: ${{ needs.pick-builder.outputs.started }}
     secrets: inherit

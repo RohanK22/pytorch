@@ -18,17 +18,22 @@ on:
         required: false
         type: string
         description: The machine chosen for each list of collectors, as JSON, under the list's machines with a space between them.
+      started:
+        required: false
+        type: string
+        description: When the run started, in seconds since 1970, as the first job of the build has it.
 
 env:
   # The compiler cache that the builds on main fill. The tests have it as on main:
   # those that compile C++ extensions do it through sccache.
   SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
   SCCACHE_REGION: us-east-1
-  # The environment's name in the names of files: its fields, with the number of devices
-  # and the mode where the entry has them.
-  NAME: ${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}-${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format('-{0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format('-{0}', fromJSON(inputs.environment).mode) || '' }}
+  # The environment's name in the names of files: its fields, and the Python and the
+  # variant of its build, of which two can have tests of the same device, with the
+  # number of devices and the mode where the entry has them.
+  NAME: ${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}-py${{ fromJSON(inputs.build).python_version }}${{ fromJSON(inputs.build).variant && format('-{0}', fromJSON(inputs.build).variant) || '' }}-${{ fromJSON(inputs.environment).device }}${{ fromJSON(inputs.environment).device_count && format('-{0}', fromJSON(inputs.environment).device_count) || '' }}${{ fromJSON(inputs.environment).mode && format('-{0}', fromJSON(inputs.environment).mode) || '' }}
   # The wheel of the build, as _tci-wheel.yml names it.
-  WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}
+  WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}${{ fromJSON(inputs.build).variant && format('-{0}', fromJSON(inputs.build).variant) || '' }}
 
 jobs:
   collect:
@@ -143,22 +148,35 @@ jobs:
           printf '#!/bin/bash\nexec docker exec --env-file %s tci env "$@"\n' "$RUNNER_TEMP/tci.env" > "$RUNNER_TEMP/tci-in"
           chmod +x "$RUNNER_TEMP/tci-in"
           echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
-      # The wheel and the packages of the entry. On Windows with uv, itself one of the
-      # packages of main's jobs there: pip takes 6 minutes for them on a machine's
-      # first job. Compiled to bytecode, as pip leaves what it installs.
+      # The wheel, then the packages of the entry: one that is built, as torchvision
+      # is, builds against the wheel, as in main's test jobs (pip_build_and_install of
+      # .ci/pytorch/common_utils.sh). On Windows with uv, itself one of the packages
+      # of main's jobs there: pip takes 6 minutes for them on a machine's first job.
+      # Compiled to bytecode, as pip leaves what it installs.
       - if: fromJSON(inputs.build).os != 'windows'
         run: |
-          "${IN:-env}" python -m pip install dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
+          "${IN:-env}" python -m pip install dist/*.whl
+      - if: fromJSON(inputs.build).os != 'windows' && fromJSON(inputs.environment).test_packages
+        run: |
+          "${IN:-env}" python -m pip install --no-build-isolation ${{ fromJSON(inputs.environment).test_packages }}
       - if: fromJSON(inputs.build).os == 'windows'
         run: |
           python -m pip install uv
           python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
-      # The tests of every test file: where the entry has `markers`, those that pytest's
-      # -m keeps for it.
+      # The tests of every test file, or of the entry's `files`, but for its
+      # `not_files`: where the entry has `markers`, those that pytest's -m keeps for
+      # it, and of those, where it has `keywords`, the ones that pytest's -k keeps
+      # for it. And those of the C++ test binaries that the wheel has, where the
+      # machine has what the wheel is built for: they have the mark `cpp`, an entry
+      # with `files` has none, and `not_files` names one as cpp/<binary>. With the
+      # `variables` of the build before the entry's: what a process is started with
+      # to import the wheel.
       - env:
           MARKERS: ${{ fromJSON(inputs.environment).markers }}
+          KEYWORDS: ${{ fromJSON(inputs.environment).keywords }}
+          NOT_FILES: ${{ fromJSON(inputs.environment).not_files }}
         run: |
-          "${IN:-env}" ${{ fromJSON(inputs.environment).variables }} python -m tools.tci collect --markers "$MARKERS" --output tci-tests.json.gz
+          "${IN:-env}" ${{ fromJSON(inputs.build).variables }} ${{ fromJSON(inputs.environment).variables }} python -m tools.tci collect --markers "$MARKERS" --keywords "$KEYWORDS" --not-files "$NOT_FILES" --output tci-tests.json.gz ${{ fromJSON(inputs.environment).files }}
       # The list, for the job that plans the shards. Kept for a day, like the wheel and
       # the plan: a job that is run again later needs the whole run again.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -212,7 +230,7 @@ jobs:
       # an environment that is planned late has short shards, the others need not end
       # before it. From its creation to its first test a job has 5 minutes, or the
       # seconds that the entry says (`setup`). The plan aims at 15 to 30 minutes for a
-      # shard, and at 20 where the start of the run or the queues have no answer. A
+      # shard, and at 20 where the queues have no answer or the run has no start. A
       # shard goes to the first of the entry's testers for which jobs wait at most 5
       # minutes longer than for the best of them: as long as the longest of two or
       # more that have waited 5 minutes for it, or as the jobs that it started in the
@@ -232,15 +250,14 @@ jobs:
         env:
           BUILD: ${{ inputs.build }}
           FIELDS: ${{ inputs.environment }}
-          # HUD tells its queues to a job that has this token, GitHub when the run
-          # started to one that has its own, Grafana which machines take no job,
-          # as during maintenance, what the jobs that a machine just started had
-          # waited, and how long the tests took, to one that has the third.
+          # HUD tells its queues to a job that has this token, Grafana which
+          # machines take no job, as during maintenance, what the jobs that a
+          # machine just started had waited, and how long the tests took, to one
+          # that has the second.
           HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
-          GITHUB_TOKEN: ${{ github.token }}
           GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
         run: |
-          python3 -m tools.tci shard --tests tci-tests.json.gz --queue "${{ join(fromJSON(inputs.environment).tester, ' ') }}" ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} ${{ fromJSON(inputs.environment).setup && format('--setup {0}', fromJSON(inputs.environment).setup) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
+          python3 -m tools.tci shard --tests tci-tests.json.gz --queue "${{ join(fromJSON(inputs.environment).tester, ' ') }}" ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} ${{ fromJSON(inputs.environment).setup && format('--setup {0}', fromJSON(inputs.environment).setup) || '' }} ${{ inputs.started && format('--started {0}', inputs.started) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
           cat tci-shards >> "$GITHUB_OUTPUT"
       # The plan, for the jobs that run its shards.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -390,15 +407,31 @@ jobs:
       # As above.
       - if: fromJSON(inputs.build).os != 'windows'
         run: |
-          "${IN:-env}" python -m pip install dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
+          "${IN:-env}" python -m pip install dist/*.whl
+      - if: fromJSON(inputs.build).os != 'windows' && fromJSON(inputs.environment).test_packages
+        run: |
+          "${IN:-env}" python -m pip install --no-build-isolation ${{ fromJSON(inputs.environment).test_packages }}
       - if: fromJSON(inputs.build).os == 'windows'
         run: |
           python -m pip install uv
           python -m uv pip install --python "$CONDA_PREFIX/python.exe" --compile-bytecode dist/*.whl ${{ fromJSON(inputs.environment).test_packages }}
-      # The test files of this shard, as many at a time as the plan has for it. Each
-      # writes a report of its test runs to test/torchci-reports.
+      # What three C++ tests of a GPU read in test/, where the tests run, as main's
+      # test script prepares it (.ci/pytorch/test.sh): a model that Python saves
+      # there, and MNIST. Where one of the two fails the job goes on: the tests that
+      # read it then fail, in the shard that has them.
+      - if: fromJSON(inputs.build).os == 'linux' && fromJSON(inputs.environment).device != 'cpu'
+        continue-on-error: true
+        run: |
+          "${IN:-env}" --chdir=test python cpp/jit/tests_setup.py setup
+      - if: fromJSON(inputs.build).os == 'linux' && fromJSON(inputs.environment).device != 'cpu'
+        continue-on-error: true
+        run: |
+          "${IN:-env}" python tools/download_mnist.py --quiet -d test/mnist
+      # The test files and C++ test binaries of this shard, as many at a time as the
+      # plan has for it. Each writes a report of its test runs to test/torchci-reports.
+      # With the variables of the build and of the entry, as where they were listed.
       - run: |
-          "${IN:-env}" ${{ fromJSON(inputs.environment).variables }} python -m tools.tci run --plan tci-plan.json --shard ${{ matrix.shard }}
+          "${IN:-env}" ${{ fromJSON(inputs.build).variables }} ${{ fromJSON(inputs.environment).variables }} python -m tools.tci run --plan tci-plan.json --shard ${{ matrix.shard }}
       # The reports, also of a shard that failed, under the key the test pages of the HUD
       # are filled from: https://hud.pytorch.org/tests/pytorch/pytorch/commit/<sha>
       - if: always()

@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import functools
+import importlib.util
 import io
 import itertools
 import logging
@@ -13,7 +14,6 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from string import Template
 from unittest import mock
@@ -5401,10 +5401,17 @@ copy_.default""",
 
 def load_test_module(name):
     testdir = Path(__file__).absolute().parent.parent
+    path = testdir / f"{name.replace('.', '/')}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
     with mock.patch("sys.path", [*sys.path, str(testdir)]):
-        return SourceFileLoader(
-            name, str(testdir / f"{name.replace('.', '/')}.py")
-        ).load_module()
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return module
 
 
 def make_wrapped(fn, ctx_fns):

@@ -20,7 +20,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -60,15 +59,19 @@ CLUSTERED = ("mt-", "lf-")
 # asks it, its data source of this name, for a job that has a token.
 DATABASE = "https://pytorchci.grafana.net/api/ds/query"
 SOURCE = "ceczcsck1b20wb"
-# The mean seconds of a passing run of each test in the last 7 days, of every run
-# where it has no passing one. By class: the tests that `named` names, and those
-# it gives no name together.
+# The mean milliseconds of a passing run of each test in the last 7 days: of those
+# that are `first` where it has any. Of every run where it has no passing one. By
+# class: the tests that `named` names, and those it gives no name together.
 TIMES = """\
 WITH seen AS (
   SELECT tests_id,
-    if(countIf(outcome = 'passed') > 0,
-       avgIf(dateDiff('millisecond', started_at, ended_at), outcome = 'passed'),
-       avg(dateDiff('millisecond', started_at, ended_at))) AS ms
+    multiIf(
+      countIf(outcome = 'passed' AND {first}) > 0,
+      avgIf(dateDiff('millisecond', started_at, ended_at),
+            outcome = 'passed' AND {first}),
+      countIf(outcome = 'passed') > 0,
+      avgIf(dateDiff('millisecond', started_at, ended_at), outcome = 'passed'),
+      avg(dateDiff('millisecond', started_at, ended_at))) AS ms
   FROM ci.runs
   WHERE started_at >= now64(3, 'UTC') - INTERVAL 7 DAY AND {ran}
   GROUP BY tests_id
@@ -76,7 +79,7 @@ WITH seen AS (
 SELECT t.file AS file, t.suite AS suite, {named} AS test,
   toUInt32(count()) AS tests, toUInt64(round(sum(seen.ms))) AS ms
 FROM seen INNER JOIN ci.tests AS t FINAL ON seen.tests_id = t.id
-WHERE t.repo = 'pytorch/pytorch' AND t.language = 'python'
+WHERE t.repo = 'pytorch/pytorch'
 GROUP BY file, suite, test"""
 # The runs of an environment: on a machine with its fields, with its variables.
 MACHINE = ("os", "cpu_architecture", "accelerator", "device_count")
@@ -86,10 +89,13 @@ OWN = (
     "kv -> kv.2 != '', arrayZip(mapKeys(env_vars), mapValues(env_vars)))) "
     "= CAST([{flags}], 'Array(Tuple(String, String))'))"
 )
-# The runs of some test files, wherever they ran.
+# The runs with a Python. A test takes longer with one Python than with another:
+# those that passed with 3.14 and with 3.14t took 12% to 19% longer with 3.14t.
+PYTHON = "environments_id IN (SELECT id FROM ci.environments WHERE python_version = {})"
+# The runs of some files, wherever they ran.
 ANYWHERE = (
     "tests_id IN (SELECT id FROM ci.tests WHERE repo = 'pytorch/pytorch' "
-    "AND language = 'python' AND file IN ({files}))"
+    "AND file IN ({files}))"
 )
 # The ci database has GitHub's jobs too, each about a minute after a machine takes it.
 # Of each machine: the jobs that it started in the last 10 minutes, of every
@@ -111,6 +117,14 @@ GROUP BY label"""
 # creation to its first test where --setup says none, and how much longer than
 # planned the slowest shard takes.
 SETUP, OVER = 300, 1.15
+# A lane of a shard is full at this many times the mean of the lanes. Of tests that
+# would end it later, it takes those that still fit, where they and the others both
+# come to these seconds at least, and to what loading their file takes: fewer are
+# not worth loading it once more.
+FULL, LEAST = 1.05, 60
+# `run` gives what a lane has of a file these seconds, its --timeout, or this many
+# times the target where that is more, and ends it then.
+TIMEOUT, LONG = 1800, 1.5
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -132,8 +146,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--goal, from three quarters of --target to one and a half times it, and are "
         "no fewer than --target where the type of the first shard is not free or "
         "their first test would not start before --goal. Where HUD's queues cannot "
-        "be read: the first type that takes jobs. Where they or the start of the run "
-        "cannot: --target. A type whose clusters hand out no machine, as during "
+        "be read: the first type that takes jobs. Where they cannot, or without "
+        "--started: --target. A type whose clusters hand out no machine, as during "
         "maintenance, is passed over, unless all are: Grafana says it, to "
         "GRAFANA_TOKEN. Without its answer, no type of those clusters stands in for "
         "the first"
@@ -144,6 +158,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "what jobs have waited for their machine included"
     )
     parser.add_argument("--goal", type=float, default=3600, help=goal)
+    started = "when the run started, in seconds since 1970: --goal counts from it"
+    parser.add_argument("--started", type=float, help=started)
     setup = "seconds from the creation of a job to its first test on a free machine"
     parser.add_argument("--setup", type=float, default=SETUP, help=setup)
     # 3 as on main (NUM_PROCS).
@@ -282,17 +298,6 @@ def deal(
     return dealt
 
 
-def since_start() -> float:
-    """Seconds since the run of the workflow that this job is part of started."""
-    names = ("GITHUB_API_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")
-    api, repository, run = (os.environ[name] for name in names)
-    token = os.environ.get("GITHUB_TOKEN")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    started = read(f"{api}/repos/{repository}/actions/runs/{run}", headers)
-    started = datetime.fromisoformat(started["run_started_at"])
-    return time.time() - started.timestamp()
-
-
 def literal(value: Any) -> str:
     """`value` as it stands in a query. A list's machine, variables and files are
     what a job that ran the tests' code wrote: only the characters that those have."""
@@ -303,24 +308,33 @@ def literal(value: Any) -> str:
     return f"'{value}'"
 
 
-def ask(sql: str, tries: int = 2, wait: int = 120) -> list[tuple[Any, ...]]:
+def ask(sql: str, tries: int = 10, wait: int = 120) -> list[tuple[Any, ...]]:
     """The rows that the ci database answers `sql` with, through Grafana, to
-    GRAFANA_TOKEN. Asked `tries` times where there is no answer, for `wait` seconds
-    each."""
+    GRAFANA_TOKEN. Asked up to `tries` times where there is no answer, `wait`
+    seconds apart: 18 to 20 minutes, about twice as long as it once had none for the
+    times, without which the tests of an environment do not run."""
     token = os.environ["GRAFANA_TOKEN"]
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     query = {"refId": "A", "datasource": {"uid": SOURCE}, "rawSql": sql, "format": 1}
     body = {"queries": [query], "from": "now-1h", "to": "now"}
     for left in reversed(range(tries)):
+        began = time.monotonic()
         try:
             result = read(DATABASE, headers, body, wait)["results"]["A"]
             if "error" in result or result.get("status", 200) != 200:
                 raise ValueError("the query failed")
             columns = result["frames"][0]["data"]["values"]
             return list(zip(*columns, strict=True))
-        except Exception:
+        except Exception as error:
             if not left:
                 raise
+            # Its kind, not its text: an error about a header has the token in it.
+            # It can come at once: the next try is `wait` seconds after this one.
+            kind = type(error).__name__
+            if isinstance(error, urllib.error.HTTPError):
+                kind = f"HTTP {error.code}"
+            print(f"the ci database: no answer ({kind})", file=sys.stderr, flush=True)
+            time.sleep(max(0.0, began + wait - time.monotonic()))
     return []
 
 
@@ -352,17 +366,24 @@ def recorded(
     those of 0.1s and more by name, `others` is how many shorter ones the class has
     and `others_seconds` their time together. Of the runs of the environment: on
     machines with the MACHINE fields of `found`, which listed the tests, and with
-    the variables `flags`. Where it has none, as a new one: of the runs of `files`
-    on every machine, by class. Also which of the two, in words."""
+    the variables `flags`. Of a test's passing runs with the Python of `found`,
+    where it has any. Where the environment has no run, as a new one: of the runs
+    of `files`, as the database names them, on every machine, by class: every test
+    is among `others`. Also which of the two, in words."""
     machine = " AND ".join(f"{name} = {literal(found[name])}" for name in MACHINE)
     pairs = [f"({literal(name)}, {literal(flags[name])})" for name in sorted(flags)]
     own = OWN.format(machine=machine, flags=", ".join(pairs))
+    first = PYTHON.format(literal(found["python_version"]))
+    named = "if(seen.ms >= 100, t.case_name, '')"
     of = "the runs of the environment"
-    rows = ask(TIMES.format(ran=own, named="if(seen.ms >= 100, t.case_name, '')"))
+    rows = ask(TIMES.format(ran=own, first=first, named=named))
     if not rows:
         of = "no run of the environment: those of its files on every machine, by class"
-        names = ", ".join(literal(f"test/{file}") for file in files)
-        rows = ask(TIMES.format(ran=ANYWHERE.format(files=names), named="''"))
+        names = ", ".join(literal(file) for file in files)
+        # No run is first: on every machine, those with its Python differ from the
+        # others in their machines and variables too.
+        anywhere = ANYWHERE.format(files=names)
+        rows = ask(TIMES.format(ran=anywhere, first="false", named="''"))
     by_file: dict[str, Any] = {}
     for file, suite, test, tests, ms in rows:
         empty = {"tests": {}, "others": 0, "others_seconds": 0.0}
@@ -436,14 +457,15 @@ def pack(
             break
         budget = sum(takes) / (shards * at_once)
 
-    # (seconds, file, its tests or None for all of the file's, whether they run alone)
-    units: list[tuple[float, str, list[str] | None, bool]] = []
+    # (seconds, file, its tests or None for all of the file's, whether they go to the
+    # part of a shard that runs alone, the seconds of each test of the file that is
+    # marked as they are)
+    units: list[tuple[float, str, list[str] | None, bool, dict[str, float]]] = []
     for (file, load, tests, width), seconds, n in zip(groups, work, pieces):
         if n == 1:
             every = (file in beside) != (file in alone)
-            units.append(
-                (load + seconds, file, None if every else list(tests), width > 1)
-            )
+            whole = None if every else list(tests)
+            units.append((load + seconds, file, whole, width > 1, tests))
             continue
         # Longest test first, each into the piece with the least so far.
         parts: list[tuple[float, int, list[str]]]
@@ -452,14 +474,15 @@ def pack(
             so_far, i, names = heapq.heappop(parts)
             names.append(test)
             heapq.heappush(parts, (so_far + tests[test], i, names))
-        units += [(load + s, file, names, width > 1) for s, _, names in parts if names]
+        cut = [(s, names) for s, _, names in parts if names]
+        units += [(load + s, file, names, width > 1, tests) for s, names in cut]
     units.sort(key=lambda unit: -unit[0])
 
     plan: list[dict[str, Any]]
     plan = [{"alone": {}, "lanes": [{} for _ in range(at_once)]} for _ in range(shards)]
 
     def put(into: dict[str, list[str] | None], unit: Any) -> float:
-        seconds, file, tests_of_piece, _ = unit
+        seconds, file, tests_of_piece, _, _ = unit
         earlier_piece = into.get(file)
         if earlier_piece is None or tests_of_piece is None:
             into[file] = tests_of_piece
@@ -476,14 +499,53 @@ def pack(
             fits = [i for i in range(shards) if starts[i] + unit[0] <= budget]
             i = fits[0] if fits else starts.index(min(starts))
             starts[i] += put(plan[i]["alone"], unit)
-    # The others each go to the lane with the least so far. A lane starts when what
-    # runs alone in its shard ends.
+    # Each of the others is offered to the lane with the least so far. A lane starts
+    # when what runs alone in its shard ends. Of a unit that would end it after it is
+    # full, the lane takes the tests that still fit, and the others wait as a unit of
+    # their own: else the last pieces of a few long files follow each other in one
+    # lane, which then takes far longer than the others.
     lanes = [(start, i, k) for i, start in enumerate(starts) for k in range(at_once)]
     heapq.heapify(lanes)
-    for unit in units:
-        if not unit[3]:
-            so_far, i, k = heapq.heappop(lanes)
-            heapq.heappush(lanes, (so_far + put(plan[i]["lanes"][k], unit), i, k))
+    waiting = [(-unit[0], n, unit) for n, unit in enumerate(units) if not unit[3]]
+    heapq.heapify(waiting)
+    # The seconds of what each lane has of a file.
+    ran: dict[tuple[int, int, str], float] = {}
+    while waiting:
+        _, n, unit = heapq.heappop(waiting)
+        seconds, file, names, _, times = unit
+        load = (beside.get(file) or alone[file])[0]
+        so_far, i, k = heapq.heappop(lanes)
+        # A file that the lane has already is not loaded again.
+        room = FULL * budget - so_far - (0 if (i, k, file) in ran else load)
+        if seconds - load > room:
+            head: list[str] = []
+            tail: list[str] = []
+            took = 0.0
+            for test in times if names is None else names:
+                fits = took + times[test] <= room
+                (head if fits else tail).append(test)
+                took += times[test] if fits else 0
+            least = max(LEAST, load)
+            if took >= least and seconds - load - took >= least:
+                rest = seconds - took
+                heapq.heappush(waiting, (-rest, n, (rest, file, tail, False, times)))
+                unit = (load + took, file, head, False, times)
+            else:
+                # The unit does not fit and is not cut: it goes whole to the lane with
+                # the least so far. Rather to one where `run` would not end what the
+                # lane then has of its file, and rather still to one where it would
+                # not if that took `OVER` times what is planned.
+                limit = max(TIMEOUT, round(LONG * target))
+                heapq.heappush(lanes, (so_far, i, k))
+                more = seconds - load
+                takes = [ran.get((x[1], x[2], file), load) + more for x in lanes]
+                late = [(t > limit, t * OVER > limit, x) for t, x in zip(takes, lanes)]
+                so_far, i, k = min(late)[2]
+                lanes.remove((so_far, i, k))
+                heapq.heapify(lanes)
+        adds = put(plan[i]["lanes"][k], unit)
+        ran[i, k, file] = ran.get((i, k, file), 0) + adds
+        heapq.heappush(lanes, (so_far + adds, i, k))
     for i, shard in enumerate(plan):
         shard["seconds"] = round(max(end for end, j, _ in lanes if j == i))
     # A test can exist where the tests run and not where they were listed: a GPU has
@@ -517,11 +579,14 @@ def run(args: argparse.Namespace) -> None:
         sys.exit(f"the tests are for {fields['device']}: collect found no device")
 
     results = {file: r for file, r in collected["files"].items() if r["tests"]}
+    # What the ci database files a file's tests under: a test file's path from the
+    # repository root, a C++ test binary's name as it is listed.
+    filed = {f: f if "binary" in r else f"test/{f}" for f, r in results.items()}
     if not os.environ.get("GRAFANA_TOKEN"):
         sys.exit("the times: not read (no GRAFANA_TOKEN)")
     began = time.monotonic()
     try:
-        of, taken = recorded(found, collected["flags"], sorted(results))
+        of, taken = recorded(found, collected["flags"], sorted(filed.values()))
     except urllib.error.HTTPError as error:
         sys.exit(f"the times: no answer (HTTP {error.code})")
     except Exception as error:  # whatever it is: no plan without them
@@ -532,6 +597,11 @@ def run(args: argparse.Namespace) -> None:
         sys.exit("the times: no run of these tests in the last 7 days")
     classes = [cls for file in taken.values() for cls in file.values()]
     default = mean_seconds(classes, 0)
+    # A C++ test starts its binary, which takes several times the mean test of a
+    # test file where a sanitizer slows the start of a process: a binary without
+    # times takes the mean of the C++ tests that have them, filed as cpp/<binary>.
+    timed = [known for file, known in taken.items() if file.startswith("cpp/")]
+    default_cpp = mean_seconds([c for known in timed for c in known.values()], default)
     # A file's seconds are those of its listing, by a fork that found torch imported.
     # A run starts a process of its own for it: collect timed how long one takes.
     start = collected["start"]
@@ -539,10 +609,17 @@ def run(args: argparse.Namespace) -> None:
     beside: dict[str, tuple[float, dict[str, float]]] = {}
     alone: dict[str, tuple[float, dict[str, float]]] = {}
     for file, r in results.items():
-        known = taken.get(f"test/{file}", {})
+        known = taken.get(filed[file], {})
+        load = r["seconds"] + start
+        # A C++ test binary runs whole, as one test: the option that names some of
+        # a file's tests is test/conftest.py's, which pytest does not load for a
+        # binary. Each of its tests takes the mean of those the database has.
+        if "binary" in r:
+            mean = mean_seconds(list(known.values()), default_cpp)
+            beside[file] = (load, {"": mean * len(r["tests"])})
+            continue
         seconds = seconds_per_test(known, default, r["tests"])
         marked = set(r.get("serial", ()))
-        load = r["seconds"] + start
         # A test of a file marked subprocess has a process of its own, which loads
         # the file again.
         each = load if r.get("subprocess") else 0
@@ -571,7 +648,7 @@ def run(args: argparse.Namespace) -> None:
     begun: dict[str, tuple[int, float]] | None = None
     unread = ""
     if machines:
-        asked = "the queues"
+        said = "the start of the run: not given"
         try:
             waits, jobs = queues(machines)
             begun, unread = started(machines)
@@ -579,27 +656,32 @@ def run(args: argparse.Namespace) -> None:
             # free: --setup has that.
             wait = deal(1, waits, begun, shut)[0][1]
             wait = wait if wait >= NEAR else 0.0
-            asked = "the start of the run"
-            late = since_start()
-            left = (args.goal - late - wait - args.setup) / OVER
-            shortest = target if wait or left <= 0 else 0.75 * target
-            target = min(max(left, shortest), target * 1.5)
-            said = f"the run started {minutes(late)} ago"
+            if args.started is not None:
+                late = time.time() - args.started
+                left = (args.goal - late - wait - args.setup) / OVER
+                shortest = target if wait or left <= 0 else 0.75 * target
+                target = min(max(left, shortest), target * 1.5)
+                said = f"the run started {minutes(late)} ago"
         except urllib.error.HTTPError as error:
-            said = f"{asked}: no answer (HTTP {error.code})"
+            said = f"the queues: no answer (HTTP {error.code})"
         except Exception as error:  # whatever it is: the usual length
             # Its kind, not its text: an error about a header has the token in it.
-            said = f"{asked}: no answer ({type(error).__name__})"
+            said = f"the queues: no answer ({type(error).__name__})"
     shards = pack(beside, alone, target, args.at_once, args.max_shards)
     known = waits or dict.fromkeys(machines, 0.0)
     testers = [m for m, _ in deal(len(shards), known, begun, shut)] if machines else []
     # The files marked subprocess: `run` launches them with --subprocess.
     apart = [file for file, r in results.items() if r.get("subprocess")]
     plan = {"times": of, "subprocess": apart, "shards": shards, "target": target}
+    # Where the wheel has each C++ test binary, from the folder of the installed
+    # torch: `run` gives the binary to pytest.
+    binaries = {file: r["binary"] for file, r in results.items() if "binary" in r}
+    plan["binaries"] = binaries
     # The machine that listed the tests: `run` checks that its own has a device too.
     plan["environment"] = found
-    # The -m expression the tests were listed with: `run` gives it to every file.
-    plan["markers"] = collected["markers"]
+    # The -m and -k expressions the tests were listed with: `run` gives both to
+    # every test file, and the second to a binary.
+    plan["markers"], plan["keywords"] = collected["markers"], collected["keywords"]
     Path(args.output).write_text(json.dumps(plan))
     if args.matrix:
         on = [{"tester": tester} for tester in testers] or [{}] * len(shards)
@@ -608,9 +690,9 @@ def run(args: argparse.Namespace) -> None:
             f.write(f"{args.matrix[1]}={json.dumps(entries)}\n")
 
     print(f"times: {of}, of the last 7 days, read in {spent:.0f}s")
-    like = ", ".join(f"{name} {found[name]}" for name in MACHINE)
+    like = ", ".join(f"{name} {found[name]}" for name in (*MACHINE, "python_version"))
     print(f"  the environment: {like}, variables {collected['flags']}")
-    unknown = [file for file in results if f"test/{file}" not in taken]
+    unknown = [file for file in results if filed[file] not in taken]
     print(
         f"{sum(len(r['tests']) for r in results.values())} tests in {len(results)} files; "
         f"no time for the {sum(len(results[file]['tests']) for file in unknown)} "

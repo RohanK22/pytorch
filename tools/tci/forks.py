@@ -16,7 +16,11 @@ of the files it has left lead with the same one. Those it forks itself.
 A fork can't use CUDA that its parent has started. So nothing here may start it:
 torch counts the GPUs through NVML while a module is imported, or through AMD SMI
 where it is built for ROCm, and a module that needs CUDA to import is left to each
-child.
+child. A module can start it without torch all the same, as common_cuda does where
+there is numba, and torch then finds no GPU in a fork: a file is listed as on a
+machine without one. So a process that has files to fork first asks a fork of its
+own whether it can use CUDA, where torch counts a GPU. Where it cannot, the
+process forks no file, and collect lists its files alone.
 
 The work is in the JSON file this is given: the files, each with its arguments and
 the file for what it prints, how many to run at once, and the seconds a file gets.
@@ -100,18 +104,44 @@ def leads(file: str) -> set[str]:
     return named
 
 
+def counted(torch: Any) -> int:
+    """The GPUs that NVML counts, or AMD SMI where torch is built for ROCm: less
+    than 0 where neither can. Starts no CUDA."""
+    count = "_device_count_amdsmi" if torch.version.hip else "_device_count_nvml"
+    return getattr(torch.cuda, count)()
+
+
 def bring(name: str) -> None:
     """Import a module of torch without starting CUDA. If it fails to import, or
     needs CUDA to, it is left to each child."""
     with mock.patch.dict(os.environ, {NVML_CHECK: "1"}):
         torch = importlib.import_module("torch")
         # Where neither can count the GPUs, torch asks CUDA, which starts it
-        count = "_device_count_amdsmi" if torch.version.hip else "_device_count_nvml"
-        if getattr(torch.cuda, count)() < 0 and torch.cuda.is_available():
+        if counted(torch) < 0 and torch.cuda.is_available():
             sys.exit("no count of the GPUs but CUDA's own: no fork can use it now")
         refused = mock.patch.object(torch.cuda, "_lazy_init", side_effect=NeedsCuda)
         with refused, contextlib.suppress(Exception, NeedsCuda):
             importlib.import_module(name)
+
+
+def usable() -> bool:
+    """Whether a fork of this process can use CUDA: a fork is asked, which starts it
+    and finds a GPU or not, and which torch may know to be a fork too many. Not
+    asked where a fork has nothing to lose: torch is not imported, is built without
+    CUDA, or counts no GPU."""
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda._is_compiled() or counted(torch) < 1:
+        return True
+    pid = os.fork()
+    if not pid:
+        found = False
+        try:
+            # What CUDA itself finds, whatever the job's environment has torch ask
+            os.environ.pop(NVML_CHECK, None)
+            found = not torch.cuda._is_in_bad_fork() and torch.cuda.is_available()
+        finally:
+            os._exit(0 if found else 1)  # without the cleanup, whatever it raised
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
 
 
 def run(job: dict[str, Any], said: TextIO) -> None:
@@ -208,6 +238,8 @@ def main() -> None:
                 jobs, forks, forked = its, [], True
         else:
             break
+    if jobs and not usable():
+        jobs = []  # each listed alone: collect does that for a file left
     each(jobs, work["seconds"], slots, said)
     for pid in forks:
         os.waitpid(pid, 0)

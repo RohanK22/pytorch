@@ -66,15 +66,19 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import _method_identity_guards_filtered, GuardBuilder, install_guard
 from ..source import (
     AttrSource,
     CellContentsSource,
     ClosureSource,
     ConstantSource,
+    ConstDictKeySource,
     DefaultsSource,
+    get_item_source_base,
     GetItemSource,
     ImportSource,
+    is_constant_source,
+    is_from_skip_guard_source,
     TypeSource,
 )
 from ..utils import (
@@ -643,7 +647,8 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     @classmethod
     def create_with_source(cls, value: Any, source: Any) -> "UserFunctionVariable":
-        install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
+        if not is_constant_source(source):
+            install_guard(source.make_guard(GuardBuilder.CLOSURE_MATCH))
         return cls(value, source=source)
 
     def __init__(
@@ -950,6 +955,46 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if (
+            self.fn is polyfills.copy.legacy_deepcopy
+            and len(args) == 2
+            and not kwargs
+            and isinstance(source := args[0].source, ConstDictKeySource)
+            and ConstantVariable.is_constant_vt(item := args[0].realize())
+            and type(memo := args[1].realize()) is variables.ConstDictVariable
+        ):
+            from .builder import SourcelessBuilder
+
+            atomic = polyfills.copy.is_deepcopy_atomic
+            check = SourcelessBuilder.create_internal_user_function(atomic)
+            item_type, owner = type(item.value), get_item_source_base(source.base)
+            keys: list[VariableTracker] = []
+            for key in memo.items:
+                typ, scope = tx.output.deepcopy_id_types.get(key.vt, (item_type, None))
+                if typ is item_type or scope not in (None, owner):
+                    keys.append(key.vt)
+            if keys and (
+                not tx.output.is_root_tracer()
+                or _method_identity_guards_filtered(tx)
+                or is_from_skip_guard_source(source)
+            ):
+                unimplemented(
+                    gb_type="Legacy deepcopy memo requires identity guards",
+                    context="copy.deepcopy",
+                    explanation="The deepcopy memo may already contain a replacement for this mapping key. Checking this requires a guard on the key's identity.",
+                    hints=["Copy the mapping outside the captured region."],
+                )
+            tokens = tuple(k.value for k in keys if ConstantVariable.is_constant_vt(k))
+            if len(tokens) == len(keys) and all(type(t) is int for t in tokens):
+                memo.install_dict_keys_match_guard()
+                hit = id(item.value) in tokens
+                if tokens:
+                    builder = GuardBuilder.DEEPCOPY_MEMO_CONTAINS_ID
+                    guard = functools.partial(builder, tokens=tokens, present=hit)
+                    install_guard(source.make_guard(guard))
+                if not hit and check.call_function(tx, [item], {}).as_python_constant():
+                    return item
+
         # Handle patch_dynamo_config call
         if self.fn is torch._dynamo.patch_dynamo_config:
             try:

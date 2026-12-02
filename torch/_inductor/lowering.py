@@ -3223,7 +3223,10 @@ _strict_complex_lowerings = {
     ),
     **dict.fromkeys(
         [
+            aten.clone.default,
             aten.full.default,
+            aten.complex.default,
+            aten.add.Tensor,
             inductor_prims.masked_sum,
             inductor_prims.force_stride_order,
         ],
@@ -3260,6 +3263,8 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
             return False
 
     complex_dtypes = _strict_complex_lowerings.get(node.target, ())
+    if node.target == aten.add.Tensor and not node.meta.get("is_gradient_acc", False):
+        complex_dtypes = ()
     value = node.meta.get("val")
     if (
         isinstance(value, torch.Tensor)
@@ -3267,6 +3272,19 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
         and is_strict_cuda_triton(value.device)
     ):
         return False
+
+    if node.target == inductor_prims.cuda_pointwise_iteration:
+        values = [
+            arg.meta.get("val") for arg in cast(list[torch.fx.Node], node.args[0])
+        ]
+        if values and all(
+            isinstance(value, torch.Tensor)
+            and value.dtype
+            in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
+            and is_strict_cuda_triton(value.device)
+            for value in values
+        ):
+            return False
 
     if node.op == "placeholder":
         return False
@@ -4866,6 +4884,17 @@ def copy(self, src, non_blocking=False):
 
 @register_lowering(aten.clone)
 def clone(x, *, memory_format=None):
+    if x.get_dtype().is_complex and is_strict_cuda_triton(x.get_device()):
+        real, imag = complex_components(x)
+        with V.graph.fake_mode:
+            example = ir.ir_node_to_tensor(x).clone(
+                memory_format=memory_format or torch.preserve_format
+            )
+            parts_example = torch.view_as_real(example)
+        return _complex_from_parts(
+            real, imag, lambda parts: constrain_to_fake_tensor(parts, parts_example)
+        )
+
     # Don't materialize the layout here based on memory_format,
     # as we want to give the scheduler opportunity to perform layout optimization.
     # Let the downstream op handle the input stride as needed.
@@ -10196,6 +10225,15 @@ add = register_pointwise(
 )
 
 
+@register_lowering(aten.complex, type_promotion_kind=None)
+def complex_tensor(real, imag):
+    if not is_strict_cuda_triton(real.get_device()):
+        return fallback_handler(aten.complex.default, add_to_fallback_set=False)(
+            real, imag
+        )
+    return _complex_from_parts(*broadcast_tensors(real, imag), constrain=True)
+
+
 def complex_components(x):
     x.realize()
     conjugate = V.graph.is_conjugate_buffer(x.get_name())
@@ -10234,6 +10272,31 @@ pointwise_add = add
 def add(a, b, *, alpha=1):
     if (out := _strict_cpu_scalar_add(a, b, alpha)) is not None:
         return out
+    if (
+        isinstance(a, TensorBox)
+        and isinstance(b, TensorBox)
+        and a.get_dtype() in (torch.complex32, torch.complex64, torch.complex128)
+        and b.get_dtype() == a.get_dtype()
+        and is_strict_cuda_triton(a.get_device())
+    ):
+        ar, ai = complex_components(a)
+        br, bi = complex_components(b)
+        component_dtype = ar.get_dtype()
+        dtype = torch.float32 if component_dtype == torch.float16 else component_dtype
+        ar, ai, br, bi = broadcast_tensors(
+            *(to_dtype(x, dtype) for x in (ar, ai, br, bi))
+        )
+        scale = complex(alpha)
+
+        def component(imaginary):
+            def fn(x, y, z):
+                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
+                return ops.add(x, _complex_scale(sr, si, y, z)[imaginary])
+
+            accumulator = ai if imaginary else ar
+            return to_dtype(make_pointwise(fn)(accumulator, br, bi), component_dtype)
+
+        return _complex_from_parts(component(False), component(True), constrain=True)
     return pointwise_add(a, b, alpha=alpha)
 
 

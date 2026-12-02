@@ -7145,9 +7145,9 @@ class Scheduler:
                 users = [v.get_name() for v in value.items]
                 logbuf.splice(f"'{key}': {users},")
         logbuf.splice("}")
-        str = logbuf.getrawvalue().rstrip()
+        users_log = logbuf.getrawvalue().rstrip()
         compute_dependencies_log.debug("BUFFER USER LIST\n")
-        compute_dependencies_log.debug("===== AFTER SCHEDULING =====\n%s", str)
+        compute_dependencies_log.debug("===== AFTER SCHEDULING =====\n%s", users_log)
 
     def insert_memory_check_nodes(self) -> None:
         from .memory import (
@@ -11625,10 +11625,17 @@ class Scheduler:
             relevant_reads = [
                 read
                 for read in reading_node.read_writes.reads
-                if self.mutation_real_name.get(read.name, read.name) == real_name
+                if self.get_buffer_alias_root(read.name)
+                == self.get_buffer_alias_root(real_name)
             ]
             if not relevant_reads:
                 continue
+            # Distinct view pointers can use equal indices for different storage locations.
+            if any(
+                self.mutation_real_name.get(read.name, read.name) != real_name
+                for read in relevant_reads
+            ):
+                return False
             device = node2.get_device()
             if device is not None and (
                 (device.type == "cpu" and config.cpu_backend == "halide")

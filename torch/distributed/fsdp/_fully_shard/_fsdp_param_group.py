@@ -83,6 +83,16 @@ class FSDPCommContext:
     all_gather_state: AllGatherState | None = None
     active_gradient_reduction: _GradientReductionState | None = None
 
+    def __init__(self) -> None:
+        # Post-forward order for implicit backward prefetching
+        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        # Start indices in post_forward_order of forwards awaiting backward
+        # (strictly increasing; a trailing entry equal to len(post_forward_order)
+        # marks a started forward that has not recorded any group yet). Tracked
+        # at forward granularity so cross-forward prefetch stays rank-consistent
+        # when ranks differ in which submodules run backward.
+        self._pending_forward_starts: list[int] = []
+
     def lazy_init(self, device: torch.device):
         self.device_handle = _get_device_handle(device.type)
         # Setting the all-gather/reduce-scatter streams to be higher priority
@@ -120,8 +130,23 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        # Post-forward order for explicit backward prefetching
-        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        self.clear_post_forward_order()
+
+    def mark_forward_start(self) -> None:
+        idx = len(self.post_forward_order)
+        if not self._pending_forward_starts or self._pending_forward_starts[-1] != idx:
+            self._pending_forward_starts.append(idx)
+
+    def finish_backward(self) -> None:
+        starts = self._pending_forward_starts
+        if starts and starts[-1] == len(self.post_forward_order):
+            starts.pop()
+        if starts:
+            starts.pop()
+
+    def clear_post_forward_order(self) -> None:
+        self.post_forward_order.clear()
+        self._pending_forward_starts.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -1092,6 +1117,12 @@ class FSDPParamGroup:
         if prev_last.modules is self.modules:
             return
         prev_start = max(0, module_start - (prev_last._param_group_index + 1))
+        # Prefetch if the target belongs to the same forward pass (e.g.
+        # retain_graph=True) or another forward still awaits backward (e.g. 1F1B).
+        starts = self.comm_ctx._pending_forward_starts
+        pending = len(starts) - (bool(starts) and starts[-1] == len(order))
+        if module_start in starts and pending <= 1:
+            return
         for target in reversed(order[prev_start:module_start]):
             self._prefetch_unshard(target, "backward")
 

@@ -329,6 +329,13 @@ class TestTransportWork(TestCase):
             with self.assertRaisesRegex(NotImplementedError, "async close"):
                 asyncio.run(transport.close_async())
 
+    def test_storage_requires_backend_support(self):
+        with _TestTransport() as transport:
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.register_storage("FILE", "/tmp/x", 1)
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.unregister_storage(None)
+
     def test_future_only_work_does_not_poll(self):
         future = torch.futures.Future()
 

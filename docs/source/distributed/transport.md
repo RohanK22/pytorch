@@ -40,6 +40,8 @@ types are rejected. Tensor contents and native handles are never serialized.
 .. autoclass:: torch.distributed._transport.MutableMemoryView
 .. autoclass:: torch.distributed._transport.RemoteBuffer
    :members:
+.. autoclass:: torch.distributed._transport.Storage
+   :members:
 .. autofunction:: torch.distributed._transport.wait_all
 .. autofunction:: torch.distributed._transport.available_transports
 .. autofunction:: torch.distributed._transport.register_transport
@@ -62,8 +64,8 @@ with torch.cuda.stream(stream):
 
 Stream transfers can be captured with `torch.cuda.graph`; each replay submits
 a new transfer. Register buffers and warm up transfers before capture. Captured
-buffers stay registered until `close`; replaying after `close` terminates
-the process.
+memory buffers stay registered until `close`; replaying after `close` terminates
+the process. See [storage](#transport-storage) for captured storage transfers.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -142,3 +144,25 @@ cannot interrupt a blocked native call, even when it releases the GIL.
 .. autoclass:: torch.distributed._transport.nixl.NIXLTransport
    :members: close_async
 ```
+
+(transport-storage)=
+## Storage
+
+Backends that support storage move registered tensors to and from files,
+objects, or block devices. `register_storage(memory_type, location, length)`
+returns a {class}`~torch.distributed._transport.Storage` whose remote buffer
+addresses byte offsets in that storage, so the same `read` and `write` calls
+work for peers and storage. `location` is a path or open file descriptor for
+`"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Keep a
+file descriptor open until the storage is unregistered.
+
+On an open transport, backends that support storage raise `ValueError` for
+their own `"FILE"`, `"OBJ"`, and `"BLOCK"` descriptors that were not registered
+on the same transport or whose storage was unregistered. Storage descriptors
+are bearer tokens granting access to the storage: never send them to peers.
+Storage transfers raise `ValueError` when given a notification. Release storage
+with `unregister_storage` after its transfers complete; it does not track
+`read_stream`/`write_stream` transfers, so synchronize their streams first.
+CUDA graphs that captured storage transfers must not be replayed after
+unregistering. A stream or graph transfer that runs after unregistering fails
+and terminates the process.

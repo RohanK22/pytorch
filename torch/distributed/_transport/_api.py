@@ -108,6 +108,7 @@ class RemoteBuffer(Protocol):
     descriptor class's ``deserialize()``. Decoders validate their schema and
     version without executing code or importing classes named by the payload.
     Descriptors grant memory access: exchange them only with authorized peers.
+    :class:`Storage` descriptors are local-only and must never be exchanged.
     """
 
     @property
@@ -153,6 +154,28 @@ class Memory(Protocol):
     ) -> MutableMemoryView: ...
 
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer: ...
+
+
+class Storage(Protocol):
+    """A file, object, or block range registered with a transport.
+
+    Its remote buffer addresses byte offsets in the storage. A storage
+    descriptor carries the unguessable secret of a live storage registration on
+    the transport that created it. Backends must use the secret to select the
+    local registration, take the target, memory type and bounds only from that
+    registration, and reject with ``ValueError`` every ``"FILE"``, ``"OBJ"`` or
+    ``"BLOCK"`` descriptor of their own class without a live local secret,
+    including stale or foreign ones; closed-transport and descriptor type errors
+    take precedence. Storage descriptors name the registering transport as their
+    peer. Only a descriptor whose secret selects a live local registration is
+    exempt from the connected-peer check; other descriptors naming the local
+    peer are not. Descriptors are bearer tokens: anyone who can submit one to
+    the registering transport can use it, so never send them to peers.
+    """
+
+    def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
+        """Return a local-only descriptor addressing this storage."""
+        ...
 
 
 class Transport(ABC):
@@ -204,7 +227,9 @@ class Transport(ABC):
     Messages are not duplicated or ordered with each other or with unrelated
     transfers. A successful send does not guarantee delivery: backends may drop
     messages a receiver leaves undrained (see each backend). Peer ids are
-    asserted by the sender, not authenticated.
+    asserted by the sender, not authenticated. Storage transfers reject
+    notifications with ``ValueError``; backends make this check before raising
+    ``NotImplementedError`` for unsupported notifications.
     """
 
     def __init__(self, device: torch.device | str | None = None) -> None:
@@ -240,7 +265,8 @@ class Transport(ABC):
         Connecting to additional peers keeps existing connections; reconnecting
         with the same connection bytes is a no-op. There is no per-peer
         disconnect; ``close`` releases all peers. Transfers to descriptors naming
-        an unconnected peer raise ``ValueError``.
+        an unconnected peer raise ``ValueError``; storage descriptors whose secret
+        selects a live local storage registration are exempt.
 
         Peers are addressed by opaque connection bytes; ``connect_rank``
         exchanges them through a Store by rank.
@@ -441,6 +467,46 @@ class Transport(ABC):
         """
         raise NotImplementedError("transport does not support memory unregistration")
 
+    def register_storage(
+        self,
+        memory_type: str,
+        location: int | str,
+        length: int,
+        *,
+        timeout: float | None = None,
+    ) -> Storage:
+        """Register ``length`` bytes of storage for local reads and writes.
+
+        ``memory_type`` is ``"FILE"`` with a path or open file descriptor,
+        ``"OBJ"`` with an object key, or ``"BLOCK"`` with a block device id.
+        ``write`` stores a registered local view at the storage descriptor's
+        byte offset and ``read`` loads from it. Backends must reject
+        notifications on storage transfers with ``ValueError``. Keep a file
+        descriptor open until the storage is released with
+        ``unregister_storage``. Backends check ``memory_type`` first, raising
+        ``ValueError`` for types other than these and ``NotImplementedError``
+        for types the backend or its configuration does not support. Backends
+        without storage support raise ``NotImplementedError`` for every input.
+        """
+        raise NotImplementedError("transport does not support storage")
+
+    def unregister_storage(
+        self, storage: Storage, *, timeout: float | None = None
+    ) -> None:
+        """Unregister storage returned by ``register_storage``.
+
+        Wait for locally submitted transfers using this storage first,
+        including stream transfers, which the transport does not track, and do
+        not replay CUDA graphs that captured them afterwards; a stream or graph
+        transfer that runs after unregistration fails and terminates the
+        process. The storage and its descriptors become invalid; later
+        transfers to them on an open transport raise ``ValueError``. Repeating
+        unregistration on the same handle is a no-op while open. Backends raise
+        ``RuntimeError`` while tracked transfers using the storage are pending.
+        Backends without storage support raise ``NotImplementedError``.
+        """
+        raise NotImplementedError("transport does not support storage")
+
     @abstractmethod
     def write(
         self,
@@ -454,7 +520,8 @@ class Transport(ABC):
         """Write a local view; return Work for async_op=True, otherwise zero.
 
         A ``notification`` is sent to the destination after the write succeeds;
-        the transfer completes once it has been sent.
+        the transfer completes once it has been sent. Storage transfers reject
+        notifications with ``ValueError``.
         """
 
     @abstractmethod
@@ -470,7 +537,8 @@ class Transport(ABC):
         """Read into a local view; return Work for async_op=True, otherwise zero.
 
         A ``notification`` is sent to the source after the read succeeds; the
-        transfer completes once it has been sent.
+        transfer completes once it has been sent. Storage transfers reject
+        notifications with ``ValueError``.
         """
 
     def write_stream(
